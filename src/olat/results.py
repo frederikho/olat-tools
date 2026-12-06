@@ -19,10 +19,20 @@ from pathlib import Path
 
 from . import client
 
-# Columns removed from the anonymised copy, matched by header text (not by position) in EVERY sheet ('Abdeckung Resultate' repeats them).
-# The user named Anmeldename, Vorname, Nachname; Matrikelnummer, Homepage and E-Mail were added as further direct identifiers.
-# 'Laufnummer' (column A) stays: it is the key back to the full file.
-DROP_HEADERS = {"anmeldename", "vorname", "nachname", "matrikelnummer", "homepage", "e-mail", "email"}
+# Columns removed from the anonymised copy, matched by header text (not by position).
+# IDENTIFIER_HEADERS are dropped in EVERY sheet ('Abdeckung Resultate' repeats them). Anmeldename, Vorname, Nachname were named by the user;
+# Matrikelnummer and E-Mail were added as further direct identifiers. 'Homepage' (link to the OLAT profile) is deliberately KEPT: the user
+# needs it as the identifier, so the copies are pseudonymised, not fully anonymous. 'Laufnummer' (column A) is kept as well.
+IDENTIFIER_HEADERS = {"anmeldename", "vorname", "nachname", "matrikelnummer", "e-mail", "email"}
+# Columns the user does not need for grading by hand (OLAT's own scoring of essays, timing, accommodation data); only on 'Resultate'.
+# 'Zusatz Zeit' / 'Nachteilsausgleich' are also sensitive. Not dropped: Datum, Gesamtdauer (s), the per-question Kommentar / Dauer (s).
+RESULT_SHEET = "Resultate"
+RESULT_DROP_HEADERS = {"status", "kursbaustein punkte", "kursbaustein bestanden", "punkte", "manuelle punkte", "endgültige punkte",
+                       "bestanden", "zusatz zeit (min.)", "nachteilsausgleich (min.)", "pkt", "start"}
+ANSWER_HEADER = re.compile(r"^\d+_\w+$")      # answer columns: 1_U1, 2_U1, ...
+ANSWER_WIDTH = 90                              # characters: wide enough to read an essay answer
+# fixed widths (characters) for other columns of the results sheet, by header text; all remaining columns are sized by their content (10-40)
+COLUMN_WIDTHS = {"kommentar": 25, "dauer (s)": 9, "datum": 15}   # Datum is a datetime shown as 'm/d/yy h:mm' (~14 characters)
 HEADER_SEARCH_ROWS = 6        # the header row is row 2 on 'Resultate'; other sheets are searched in the first rows
 FINISHED_STATES = (None,)     # taskStatus is null once the finished task has left the task table (seen: newTask -> inWork -> null)
 FAILED_STATES = ("failed", "cancelled")
@@ -101,9 +111,9 @@ def archive_run(course_id, title="Test results archive", log=print):
 
 # --- anonymisation ---------------------------------------------------------------------------------------------------------------
 def _header(ws):
-    """(header row, [columns to drop]) of a sheet; (None, []) if it has none of the identifier columns."""
+    """(header row, identifier columns) of a sheet; (None, []) if it has none. The header row is searched in the first rows."""
     for row in range(1, HEADER_SEARCH_ROWS + 1):
-        cols = [c for c in range(1, ws.max_column + 1) if str(ws.cell(row, c).value or "").strip().lower() in DROP_HEADERS]
+        cols = [c for c in range(1, ws.max_column + 1) if str(ws.cell(row, c).value or "").strip().lower() in IDENTIFIER_HEADERS]
         if cols:
             return row, cols
     return None, []
@@ -124,10 +134,31 @@ def _identifiers(ws, header_row, cols):
     return found
 
 
-def anonymize(src, outdir=None):
-    """Writes <outdir>/<name>_anonymized.xlsx without the identifier columns and with empty author properties.
+def _format(ws, header_row):
+    """Readable widths after the columns were deleted (openpyxl does not shift column widths): wide, wrapped answer columns."""
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+    for c in range(1, ws.max_column + 1):
+        head = str(ws.cell(header_row, c).value or "")
+        letter = get_column_letter(c)
+        if ws.title == RESULT_SHEET and ANSWER_HEADER.match(head):
+            ws.column_dimensions[letter].width = ANSWER_WIDTH
+            for r in range(header_row + 1, ws.max_row + 1):
+                ws.cell(r, c).alignment = Alignment(wrap_text=True, vertical="top")
+        elif head.strip().lower() in COLUMN_WIDTHS and ws.title == RESULT_SHEET:
+            ws.column_dimensions[letter].width = COLUMN_WIDTHS[head.strip().lower()]
+        else:
+            longest = max((len(str(ws.cell(r, c).value)) for r in range(1, min(ws.max_row, header_row + 3) + 1)
+                           if ws.cell(r, c).value is not None), default=0)
+            ws.column_dimensions[letter].width = min(max(longest + 2, 10), 40)
+    if ws.title == RESULT_SHEET:
+        ws.freeze_panes = ws.cell(header_row + 1, 3)       # keep Laufnummer + Homepage and the header visible while scrolling
 
-    Leak check: none of the dropped values may appear in any cell of the saved file. Returns (path, dropped columns, hit coordinates).
+
+def anonymize(src, outdir=None):
+    """Writes <outdir>/<name>_anonymized.xlsx without the identifier and the unneeded result columns, with empty author properties.
+
+    Leak check: none of the dropped identifier values may appear in any cell of the saved file. Returns (path, dropped columns, hit coordinates).
     Needs openpyxl (system python lacks it: run through ~/.venvs/olat/bin/python).
     """
     try:
@@ -138,16 +169,21 @@ def anonymize(src, outdir=None):
     outdir = outdir or client.ANON_DIR
     os.makedirs(outdir, exist_ok=True)
     wb = openpyxl.load_workbook(src)
-    plan, ids, dropped = {}, set(), []
-    for ws in wb.worksheets:                      # pass 1: find the columns and collect their values before anything is deleted
-        header_row, cols = _header(ws)
-        if cols:
-            plan[ws.title] = cols
-            dropped += [f"{ws.title}:{ws.cell(header_row, c).value}" for c in cols]
-            ids |= _identifiers(ws, header_row, cols)
-    for ws in wb.worksheets:                      # pass 2: delete right to left
+    plan, header_rows, ids, dropped = {}, {}, set(), []
+    for ws in wb.worksheets:                      # pass 1: find the columns and collect identifier values before anything is deleted
+        header_row, id_cols = _header(ws)
+        if not id_cols:
+            continue
+        extra = [c for c in range(1, ws.max_column + 1)
+                 if ws.title == RESULT_SHEET and str(ws.cell(header_row, c).value or "").strip().lower() in RESULT_DROP_HEADERS]
+        plan[ws.title], header_rows[ws.title] = sorted(set(id_cols + extra)), header_row
+        dropped += [f"{ws.title}:{ws.cell(header_row, c).value}" for c in plan[ws.title]]
+        ids |= _identifiers(ws, header_row, id_cols)
+    for ws in wb.worksheets:                      # pass 2: delete right to left, then make the sheet readable
         for c in sorted(plan.get(ws.title, []), reverse=True):
             ws.delete_cols(c)
+        if ws.title in header_rows:
+            _format(ws, header_rows[ws.title])
     wb.properties.creator = ""
     wb.properties.lastModifiedBy = ""
     out = os.path.join(outdir, os.path.splitext(os.path.basename(src))[0] + "_anonymized.xlsx")

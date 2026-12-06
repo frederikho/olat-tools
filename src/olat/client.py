@@ -4,6 +4,8 @@ The API accepts the session cookie of a logged-in browser session (Basic auth wi
 CLAUDE.md of the course folder). The cookie lives in the 'Cookie=' line of the credentials file in the repo root; it is never printed.
 """
 import json
+import os
+import ssl
 import urllib.error
 import urllib.request
 import uuid
@@ -15,7 +17,25 @@ CREDENTIALS = ROOT / "OpenOlat API Credentials.env"      # git-ignored; the agen
 PRIVATE_DIR = ROOT / "private_downloads"                 # full student data; the agent never reads it
 ANON_DIR = ROOT / "anonymized"                           # anonymised copies; the agent may read these
 LOG_FILE = ROOT / "olat_check.log"
-FIREFOX_PROFILE = Path("/mnt/c/Users/frederik-msi/AppData/Roaming/Mozilla/Firefox/Profiles/40oesw6i.default-release")
+FIREFOX_PROFILE_CANDIDATES = [
+    Path("/mnt/c/Users/frederik-msi/AppData/Roaming/Mozilla/Firefox/Profiles/40oesw6i.default-release"),   # Windows Firefox seen from WSL
+    Path.home() / "snap/firefox/common/.mozilla/firefox/45bsx1q6.frederik",                             # Linux machine, snap Firefox
+    Path.home() / ".mozilla/firefox/m54xjczb.frederik-profil",                                         # Linux machine, non-snap Firefox
+]
+
+
+def _pick_firefox_profile():
+    """OLAT_FIREFOX_PROFILE if set; else the candidate whose session store was written last; else the first existing one."""
+    if os.environ.get("OLAT_FIREFOX_PROFILE"):
+        return Path(os.environ["OLAT_FIREFOX_PROFILE"])
+    existing = [p for p in FIREFOX_PROFILE_CANDIDATES if p.is_dir()]
+    with_store = [p for p in existing if (p / "sessionstore-backups" / "recovery.jsonlz4").exists()]
+    if with_store:
+        return max(with_store, key=lambda p: (p / "sessionstore-backups" / "recovery.jsonlz4").stat().st_mtime)
+    return existing[0] if existing else FIREFOX_PROFILE_CANDIDATES[0]
+
+
+FIREFOX_PROFILE = _pick_firefox_profile()
 
 # --- constants -------------------------------------------------------------------------------------------------------------------
 BASE = "https://olat.vcrp.de/restapi"
@@ -49,6 +69,17 @@ def set_cookie(value):
 
 
 # --- HTTP ------------------------------------------------------------------------------------------------------------------------
+def _ssl_context():
+    """Default context; if this Python's OpenSSL points to a CA path that does not exist (seen on the Linux machine), use the system bundle."""
+    paths = ssl.get_default_verify_paths()
+    if not (paths.cafile or paths.capath) and os.path.exists(SYSTEM_CA_BUNDLE):
+        return ssl.create_default_context(cafile=SYSTEM_CA_BUNDLE)
+    return ssl.create_default_context()
+
+
+SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
+
 def request(method, path, data=None, content_type=None, accept="application/json", timeout=60):
     """Returns (status, body bytes). HTTP errors are returned, not raised; timeouts and network errors are raised.
 
@@ -60,7 +91,7 @@ def request(method, path, data=None, content_type=None, accept="application/json
         headers["Content-Type"] = content_type
     req = urllib.request.Request(BASE + path, headers=headers, method=method, data=data)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, err.read()

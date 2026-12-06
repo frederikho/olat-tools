@@ -11,8 +11,10 @@ import openpyxl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from olat import results, session  # noqa: E402
 
-HEADER = ["Laufnummer", "Anmeldename", "Vorname", "Nachname", "Matrikelnummer", "Homepage", "Status", "Punkte", "1_U1"]
-ROW = [1, "mmuster", "Maxi", "Musterfrau", "1234567", "https://example.org/u/1", "beendet", 2.5, "My answer by Musterfrau"]
+HEADER = ["Laufnummer", "Anmeldename", "Vorname", "Nachname", "Matrikelnummer", "Homepage", "Status", "Kursbaustein Punkte", "Punkte",
+          "Zusatz Zeit (Min.)", "Nachteilsausgleich (Min.)", "Datum", "1_U1", "Pkt", "Start", "Kommentar", "2_U1", "Pkt", "Start", "Kommentar"]
+ROW = [1, "mmuster", "Maxi", "Musterfrau", "1234567", "https://example.org/u/1", "beendet", 2.5, 2.5, 15, 15, "2026-11-11",
+       "My answer by Musterfrau", 1.0, "10:00", None, "Second answer", 0.5, "10:05", None]
 
 
 def make_workbook(path, leak_into_other_sheet=False):
@@ -42,13 +44,29 @@ class AnonymizeTest(unittest.TestCase):
         out, dropped, hits = results.anonymize(src, tmp / "out")
         return openpyxl.load_workbook(out), dropped, hits
 
-    def test_identifier_columns_are_dropped_in_every_sheet(self):
-        wb, dropped, hits = self.run_anonymize()
+    def test_identifier_columns_are_dropped_in_every_sheet_but_homepage_stays(self):
+        wb, dropped, _ = self.run_anonymize()
+        self.assertEqual([c.value for c in wb["Resultate"][2]], ["Laufnummer", "Homepage", "Datum", "1_U1", "Kommentar", "2_U1", "Kommentar"])
+        self.assertEqual([c.value for c in wb["Resultate"][3]][:4], [1, "https://example.org/u/1", "2026-11-11", "My answer by Musterfrau"])
+        cov = [c.value for c in wb["Abdeckung Resultate"][4]]
+        self.assertIn("Homepage", cov)
+        self.assertNotIn("Anmeldename", cov)
+        self.assertEqual(len(dropped), 17)
+
+    def test_result_columns_are_dropped_only_on_the_result_sheet(self):
+        wb, _, _ = self.run_anonymize()
         header = [c.value for c in wb["Resultate"][2]]
-        self.assertEqual(header, ["Laufnummer", "Status", "Punkte", "1_U1"])
-        self.assertEqual([c.value for c in wb["Resultate"][3]][:3], [1, "beendet", 2.5])
-        self.assertNotIn("Anmeldename", [c.value for c in wb["Abdeckung Resultate"][4]])
-        self.assertEqual(len(dropped), 10)
+        for gone in ("Status", "Kursbaustein Punkte", "Punkte", "Pkt", "Start", "Zusatz Zeit (Min.)", "Nachteilsausgleich (Min.)"):
+            self.assertNotIn(gone, header)
+
+    def test_answer_columns_are_wide_and_wrapped(self):
+        ws = self.run_anonymize()[0]["Resultate"]
+        self.assertEqual(ws.column_dimensions["D"].width, results.ANSWER_WIDTH)
+        self.assertEqual(ws.column_dimensions["F"].width, results.ANSWER_WIDTH)
+        self.assertTrue(ws["D3"].alignment.wrap_text)
+        self.assertEqual(ws.column_dimensions["E"].width, results.COLUMN_WIDTHS["kommentar"])
+        self.assertEqual(ws.column_dimensions["C"].width, results.COLUMN_WIDTHS["datum"])
+        self.assertEqual(ws.freeze_panes, "C3")
 
     def test_clean_file_has_no_leak_hits_except_the_answer_text_naming_the_student(self):
         _, _, hits = self.run_anonymize()
