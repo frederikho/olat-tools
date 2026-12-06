@@ -7,12 +7,14 @@
   lock-probe <course> <node> <test-entry-key>   is the course editor free? (harmless re-save of a test node)
   archive list|start|fetch|run <course> [key|title]   course archive with the answer texts; `run` = start + wait + download + anonymise
   anonymize <results.xlsx> [--out DIR]          anonymised copy of a results Excel (e.g. one downloaded manually)
+  members <repo-entry-key>                      participant list -> private_downloads/ (owner only; prints counts and column names, never data)
+  grading <anonymized.xlsx> <assessment.json> <out.xlsx>   build/update the grading workbook; the instructor's columns are always kept
 Exit codes of `check`: 0 OK, 10 session expired (log in to OLAT in Firefox again), 11 blocked by an earlier slow request, 12 other.
 """
 import argparse
 import json
 
-from . import client, courses, results, session
+from . import client, courses, grading, members, results, session
 
 
 def _parser():
@@ -42,6 +44,12 @@ def _parser():
     s = sub.add_parser("anonymize")
     s.add_argument("xlsx")
     s.add_argument("--out")
+    s = sub.add_parser("members")
+    s.add_argument("entry_key")
+    s = sub.add_parser("grading")
+    s.add_argument("anonymized")
+    s.add_argument("assessment")
+    s.add_argument("out")
     return p
 
 
@@ -87,4 +95,21 @@ def main(argv=None):
     elif cmd == "anonymize":
         out, dropped, hits = results.anonymize(args.xlsx, args.out)
         print(f"anonymised: {out.name}\n  dropped: {dropped}\n  leak-check hits: {len(hits)} {hits[:10] or ''}")
+    elif cmd == "members":
+        title, users, report = members.fetch_participants(args.entry_key)
+        for name, status, count in report:
+            print(f"{name}: HTTP {status}" + (f", {count} participants" if count is not None else ""))
+        if not users:
+            print("no participants received (403 = you are not owner of this course) - nothing written")
+            return 1
+        path, header = members.write_xlsx(title, users)
+        print(f"written (private, not read): {path.name}\n  {len(users)} participants (merged by user key)\n  columns: {header}")
+    elif cmd == "grading":
+        try:
+            info = grading.build(args.anonymized, args.assessment, args.out)
+        except grading.GradingError as err:
+            print(f"NOT WRITTEN: {err}")
+            return 1
+        for k, v in info.items():
+            print(f"{k}: {v}")
     return 0

@@ -10,6 +10,8 @@ src/olat/
   session.py            Firefox cookie reader (own LZ4 decoder), `check` (session verdict + log)
   courses.py            course structure, test upload/attach/options, editor-lock probe
   results.py            course archive with answer texts, anonymised Excel copies
+  members.py            participant list of a course -> private_downloads/ (owner only, never printed)
+  grading.py            grading workbook: Claude's assessment + the instructor's own columns, which every rebuild keeps
   cli.py                argparse entry point (python -m olat works too)
 tests/                  unit tests (invented data only)
 docs/openapi.json       REST spec of the server (needs login to download)
@@ -23,6 +25,7 @@ Setup (once): `python3 -m venv ~/.venvs/olat && ~/.venvs/olat/bin/pip install -e
 ~/.venvs/olat/bin/olat check                      # always first; exit 0 = session OK
 ~/.venvs/olat/bin/olat nodes <course> --type iqtest
 ~/.venvs/olat/bin/olat archive run <course>       # start, wait, download, anonymise
+~/.venvs/olat/bin/olat grading <anonymized.xlsx> <assessment.json> <grading.xlsx>   # build/update the grading workbook
 ~/.venvs/olat/bin/python -m unittest discover -s tests
 ```
 
